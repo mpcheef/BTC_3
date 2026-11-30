@@ -1,5 +1,5 @@
 import os
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from pydantic import BaseModel
 from pybit.unified_trading import HTTP
 
@@ -61,15 +61,8 @@ def get_open_position_qty(symbol: str) -> float:
         return 0.0
     return float(positions[0].get("size", 0.0))
 
-@app.api_route("/health", methods=["GET", "HEAD"])
-def health_check():
-    return {"status": "ok", "mode": "TESTNET" if USE_TESTNET else "REAL"}
-
-@app.post("/webhook")
-def receive_webhook(data: WebhookPayload):
-    if not WEBHOOK_SECRET or data.secret != WEBHOOK_SECRET:
-        raise HTTPException(status_code=403, detail="Nieprawidłowe hasło webhooka")
-
+def process_webhook_in_background(data: WebhookPayload):
+    """Funkcja wykonująca operacje na Bybit w tle, już po odesłaniu 200 OK do TradingView."""
     try:
         symbol = data.symbol
         cfg = SYMBOL_CONFIG.get(symbol, {"qty_decimals": 3, "min_qty": 0.001, "price_decimals": 1})
@@ -78,14 +71,17 @@ def receive_webhook(data: WebhookPayload):
         if data.action in ["OPEN_LONG", "OPEN_SHORT"]:
             # 1. Sprawdzenie czy pozycja nie jest już otwarta
             if get_open_position_qty(symbol) > 0:
-                return {"status": "ignored", "message": "Pozycja jest już otwarta"}
+                print(f"[IGNORED] {symbol}: Pozycja jest już otwarta.")
+                return
 
             balance = get_usdt_balance()
             if balance <= 10:
-                return {"status": "error", "message": f"Zbyt niskie saldo USDT: {balance}"}
+                print(f"[ERROR] {symbol}: Zbyt niskie saldo USDT: {balance}")
+                return
 
             if data.stop_distance <= 0 or data.entry_price <= 0:
-                return {"status": "error", "message": "Nieprawidłowa wartość stop_distance lub entry_price"}
+                print(f"[ERROR] {symbol}: Nieprawidłowa wartość stop_distance lub entry_price")
+                return
 
             # 2. Wyliczenie wielkości pozycji z limitem dla dźwigni 5x (bezpieczny mnożnik 4.5x)
             risk_usdt = balance * (data.risk_pct / 100.0)
@@ -106,22 +102,17 @@ def receive_webhook(data: WebhookPayload):
                 stopLoss=str(sl_rounded),
                 slTriggerBy="LastPrice",
             )
-            return {
-                "status": "opened",
-                "side": side,
-                "qty": qty,
-                "sl_price": sl_rounded,
-                "balance_usdt": balance,
-                "order": order,
-            }
+            print(f"[OPENED] {symbol} | Side: {side} | Qty: {qty} | SL: {sl_rounded} | Order: {order}")
 
         elif data.action == "UPDATE_SL":
             current_qty = get_open_position_qty(symbol)
             if current_qty <= 0:
-                return {"status": "ignored", "message": "Brak otwartej pozycji do aktualizacji SL"}
+                print(f"[IGNORED] {symbol}: Brak otwartej pozycji do aktualizacji SL.")
+                return
 
             if data.sl_price <= 0:
-                return {"status": "error", "message": "Nieprawidłowa cena sl_price"}
+                print(f"[ERROR] {symbol}: Nieprawidłowa cena sl_price.")
+                return
 
             sl_rounded = round(data.sl_price, cfg["price_decimals"])
             res = session.set_trading_stop(
@@ -131,16 +122,13 @@ def receive_webhook(data: WebhookPayload):
                 slTriggerBy="LastPrice",
                 positionIdx=0,
             )
-            return {
-                "status": "sl_updated",
-                "new_sl": sl_rounded,
-                "response": res,
-            }
+            print(f"[SL_UPDATED] {symbol} | New SL: {sl_rounded} | Response: {res}")
 
         elif data.action in ["CLOSE_LONG", "CLOSE_SHORT"]:
             current_qty = get_open_position_qty(symbol)
             if current_qty <= 0:
-                return {"status": "ignored", "message": "Brak otwartej pozycji (prawdopodobnie zamknięta przez SL)"}
+                print(f"[IGNORED] {symbol}: Brak otwartej pozycji (prawdopodobnie zamknięta przez SL).")
+                return
 
             close_side = "Sell" if data.action == "CLOSE_LONG" else "Buy"
             order = session.place_order(
@@ -151,14 +139,24 @@ def receive_webhook(data: WebhookPayload):
                 qty=str(current_qty),
                 reduceOnly=True,
             )
-            return {
-                "status": "closed",
-                "side": close_side,
-                "qty": current_qty,
-                "order": order,
-            }
+            print(f"[CLOSED] {symbol} | Side: {close_side} | Qty: {current_qty} | Order: {order}")
 
-        return {"status": "ignored", "message": "Nieznana akcja"}
+        else:
+            print(f"[IGNORED] {symbol}: Nieznana akcja {data.action}")
 
     except Exception as e:
-        return {"status": "bybit_error", "details": str(e)}
+        print(f"[BYBIT_ERROR] {data.symbol}: {str(e)}")
+
+@app.api_route("/health", methods=["GET", "HEAD"])
+def health_check():
+    return {"status": "ok", "mode": "TESTNET" if USE_TESTNET else "REAL"}
+
+@app.post("/webhook")
+def receive_webhook(data: WebhookPayload, background_tasks: BackgroundTasks):
+    if not WEBHOOK_SECRET or data.secret != WEBHOOK_SECRET:
+        raise HTTPException(status_code=403, detail="Nieprawidłowe hasło webhooka")
+
+    # Przekazujemy wykonanie do kolejki w tle i od razu zwracamy odpowiedź 200 OK
+    background_tasks.add_task(process_webhook_in_background, data)
+    
+    return {"status": "accepted", "action": data.action, "symbol": data.symbol}
