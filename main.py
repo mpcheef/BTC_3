@@ -22,6 +22,9 @@ SYMBOL_CONFIG = {
     "ETHUSDT": {"qty_decimals": 2, "min_qty": 0.01, "price_decimals": 2},
 }
 
+# [NOWE] Na Testnecie IndexPrice chroni przed szpilami w płytkim arkuszu zleceń
+SL_TRIGGER_TYPE = "IndexPrice" if USE_TESTNET else "LastPrice"
+
 class WebhookPayload(BaseModel):
     secret: str
     symbol: str
@@ -55,13 +58,19 @@ def get_usdt_balance() -> float:
             return float(c.get("walletBalance", 0.0))
     return 0.0
 
-def get_open_position_qty(symbol: str) -> float:
+# [NOWE] Pobiera nie tylko rozmiar, ale też stronę pozycji i aktualny SL z Bybit
+def get_open_position_details(symbol: str) -> dict:
     res = session.get_positions(category="linear", symbol=symbol)
     positions = res.get("result", {}).get("list", [])
     first_pos = next(iter(positions), None)
     if not first_pos:
-        return 0.0
-    return float(first_pos.get("size", 0.0))
+        return {"size": 0.0, "side": "", "stop_loss": 0.0}
+
+    size = float(first_pos.get("size", 0.0) or 0.0)
+    side = first_pos.get("side", "")
+    sl_raw = first_pos.get("stopLoss", "")
+    current_sl = float(sl_raw) if sl_raw else 0.0
+    return {"size": size, "side": side, "stop_loss": current_sl}
 
 def execute_bybit_logic(data: WebhookPayload):
     try:
@@ -70,8 +79,8 @@ def execute_bybit_logic(data: WebhookPayload):
         ensure_leverage(symbol, "5")
 
         if data.action in ["OPEN_LONG", "OPEN_SHORT"]:
-            # 1. Sprawdzenie czy pozycja nie jest już otwarta
-            if get_open_position_qty(symbol) > 0:
+            pos = get_open_position_details(symbol)
+            if pos["size"] > 0:
                 print({"status": "ignored", "message": "Pozycja jest już otwarta"}, flush=True)
                 return
 
@@ -84,7 +93,7 @@ def execute_bybit_logic(data: WebhookPayload):
                 print({"status": "error", "message": "Nieprawidłowa wartość stop_distance lub entry_price"}, flush=True)
                 return
 
-            # 2. Wyliczenie wielkości pozycji z limitem dla dźwigni 5x (bezpieczny mnożnik 4.5x)
+            # Wyliczenie wielkości pozycji z limitem dla dźwigni 5x (bezpieczny mnożnik 4.5x)
             risk_usdt = balance * (data.risk_pct / 100.0)
             raw_qty = risk_usdt / data.stop_distance
             max_safe_qty = (balance * 4.5) / data.entry_price
@@ -101,20 +110,25 @@ def execute_bybit_logic(data: WebhookPayload):
                 orderType="Market",
                 qty=str(qty),
                 stopLoss=str(sl_rounded),
-                slTriggerBy="LastPrice",
+                slTriggerBy=SL_TRIGGER_TYPE,
             )
             print({
                 "status": "opened",
                 "side": side,
                 "qty": qty,
                 "sl_price": sl_rounded,
+                "trigger": SL_TRIGGER_TYPE,
                 "balance_usdt": balance,
                 "order": order,
             }, flush=True)
             return
 
         elif data.action == "UPDATE_SL":
-            current_qty = get_open_position_qty(symbol)
+            pos = get_open_position_details(symbol)
+            current_qty = pos["size"]
+            current_side = pos["side"]
+            current_sl = pos["stop_loss"]
+
             if current_qty <= 0:
                 print({"status": "ignored", "message": "Brak otwartej pozycji do aktualizacji SL"}, flush=True)
                 return
@@ -124,22 +138,40 @@ def execute_bybit_logic(data: WebhookPayload):
                 return
 
             sl_rounded = round(data.sl_price, cfg["price_decimals"])
+
+            # [NOWE] Twarda blokada przed poszerzeniem (oddaleniem) Stop Lossa
+            if current_sl > 0:
+                if current_side == "Buy" and sl_rounded <= current_sl:
+                    print({
+                        "status": "ignored",
+                        "message": f"Odrzucono poszerzenie SL dla Long: nowy ({sl_rounded}) <= obecny ({current_sl})"
+                    }, flush=True)
+                    return
+                if current_side == "Sell" and sl_rounded >= current_sl:
+                    print({
+                        "status": "ignored",
+                        "message": f"Odrzucono poszerzenie SL dla Short: nowy ({sl_rounded}) >= obecny ({current_sl})"
+                    }, flush=True)
+                    return
+
             res = session.set_trading_stop(
                 category="linear",
                 symbol=symbol,
                 stopLoss=str(sl_rounded),
-                slTriggerBy="LastPrice",
+                slTriggerBy=SL_TRIGGER_TYPE,
                 positionIdx=0,
             )
             print({
                 "status": "sl_updated",
+                "old_sl": current_sl,
                 "new_sl": sl_rounded,
                 "response": res,
             }, flush=True)
             return
 
         elif data.action in ["CLOSE_LONG", "CLOSE_SHORT"]:
-            current_qty = get_open_position_qty(symbol)
+            pos = get_open_position_details(symbol)
+            current_qty = pos["size"]
             if current_qty <= 0:
                 print({"status": "ignored", "message": "Brak otwartej pozycji (prawdopodobnie zamknięta przez SL)"}, flush=True)
                 return
@@ -168,7 +200,7 @@ def execute_bybit_logic(data: WebhookPayload):
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "mode": "TESTNET" if USE_TESTNET else "REAL"}
+    return {"status": "ok", "mode": "TESTNET" if USE_TESTNET else "REAL", "sl_trigger": SL_TRIGGER_TYPE}
 
 @app.post("/webhook")
 def receive_webhook(data: WebhookPayload, background_tasks: BackgroundTasks):
